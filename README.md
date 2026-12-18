@@ -97,6 +97,16 @@ listener.listen("myQueue");
 Set<String> queuesWithWork = listener.pollInsertNotifications(5000);
 ````
 
+To be called back as soon as a notification arrives, start a `PgmqInsertListener` on that connection. It listens to the given queues and hands each notified queue name to your consumer from a virtual thread:
+````java
+try (PgmqInsertListener listener = PgmqInsertListener.start(listeningConnection, List.of("myQueue"),
+        queueName -> process(client.read(queueName, 30, 10)),
+        error -> log.warn("insert listener", error))) {
+    ...
+}
+````
+While the listener runs, the connection belongs to it: any other statement on it waits for the listener to release it. A connection outside autocommit is rejected. An exception thrown by your consumer goes to the error handler and delivery goes on; an `SQLException` from the connection goes to the error handler and stops the listener, which does not reconnect. `close()` stops the listener, waits for the consumer to return and unlistens, handing the connection back. You can call it from the consumer itself. A notification only says that a queue has work: notifications can be throttled or coalesced, so read until the queue is empty rather than expecting one message per notification.
+
 Notifications can be emitted in two ways:
 
 - `client.enableNotifyInsert("myQueue")` (optionally with a throttle in ms) installs PGMQ's trigger, so every insert notifies automatically. The trigger locks a throttle row until the producer commits, which serializes the producers of that queue.

@@ -2,6 +2,7 @@ package org.andreaesposito.pgmq.jdbc.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -15,6 +16,13 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -23,6 +31,7 @@ import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.postgresql.PGConnection;
 import org.postgresql.ds.PGSimpleDataSource;
 import org.postgresql.util.PSQLState;
 import org.testcontainers.containers.GenericContainer;
@@ -43,6 +52,8 @@ class PgMqJdbcClientTest {
 	private static final String QUEUE = "test_queue";
 	private static final String OTHER_QUEUE = "other_queue";
 	private static final String PARTITIONED_QUEUE = "partitioned_queue";
+	private static final Consumer<Exception> IGNORE_ERRORS = error -> {
+	};
 
 	@BeforeAll
 	static void setUpAll() throws SQLException {
@@ -750,6 +761,94 @@ class PgMqJdbcClientTest {
 	}
 
 	@Test
+	void insertListenerHandsTheQueueNameToTheConsumerWhenNotifyInsertIsCommitted() throws Exception {
+		BlockingQueue<String> notifiedQueues = new LinkedBlockingQueue<>();
+		try (Connection listening = dataSource.getConnection();
+				PgmqInsertListener listener = PgmqInsertListener.start(listening, List.of(QUEUE), notifiedQueues::add, IGNORE_ERRORS)) {
+			client.notifyInsert(QUEUE);
+
+			assertEquals(QUEUE, notifiedQueues.poll(5, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
+	void insertListenerReportsAFailingConsumerAndKeepsDelivering() throws Exception {
+		RuntimeException consumerFailure = new IllegalStateException("consumer failed");
+		BlockingQueue<String> notifiedQueues = new LinkedBlockingQueue<>();
+		BlockingQueue<Exception> errors = new LinkedBlockingQueue<>();
+		AtomicBoolean firstNotification = new AtomicBoolean(true);
+		Consumer<String> failingOnFirstNotification = queueName -> {
+			if (firstNotification.getAndSet(false))
+				throw consumerFailure;
+			notifiedQueues.add(queueName);
+		};
+		try (Connection listening = dataSource.getConnection();
+				PgmqInsertListener listener = PgmqInsertListener.start(listening, List.of(QUEUE), failingOnFirstNotification, errors::add)) {
+			client.notifyInsert(QUEUE);
+			assertEquals(consumerFailure, errors.poll(5, TimeUnit.SECONDS));
+
+			client.notifyInsert(QUEUE);
+			assertEquals(QUEUE, notifiedQueues.poll(5, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
+	void insertListenerReportsALostConnectionAndClosesQuietly() throws Exception {
+		BlockingQueue<Exception> errors = new LinkedBlockingQueue<>();
+		try (Connection listening = dataSource.getConnection();
+				PgmqInsertListener listener = PgmqInsertListener.start(listening, List.of(QUEUE), queueName -> {
+				}, errors::add)) {
+			terminateBackendOf(listening);
+
+			assertInstanceOf(SQLException.class, errors.poll(5, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
+	void closedInsertListenerStopsDeliveringAndHandsTheConnectionBack() throws Exception {
+		BlockingQueue<String> notifiedQueues = new LinkedBlockingQueue<>();
+		try (Connection listening = dataSource.getConnection()) {
+			PgmqInsertListener.start(listening, List.of(QUEUE), notifiedQueues::add, IGNORE_ERRORS).close();
+
+			client.notifyInsert(QUEUE);
+
+			assertTrue(new PgmqJdbcClient(listening).pollInsertNotifications(500).isEmpty());
+			assertTrue(notifiedQueues.isEmpty());
+		}
+	}
+
+	@Test
+	void insertListenerCanBeClosedFromItsOwnConsumer() throws Exception {
+		AtomicReference<PgmqInsertListener> listener = new AtomicReference<>();
+		CountDownLatch closed = new CountDownLatch(1);
+		Consumer<String> closingListener = queueName -> {
+			try {
+				listener.get().close();
+				closed.countDown();
+			} catch (SQLException e) {
+				throw new IllegalStateException(e);
+			}
+		};
+		try (Connection listening = dataSource.getConnection()) {
+			listener.set(PgmqInsertListener.start(listening, List.of(QUEUE), closingListener, IGNORE_ERRORS));
+
+			client.notifyInsert(QUEUE);
+
+			assertTrue(closed.await(5, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
+	void insertListenerRejectsAConnectionOutsideAutocommit() throws SQLException {
+		try (Connection listening = dataSource.getConnection()) {
+			listening.setAutoCommit(false);
+
+			assertThrows(IllegalArgumentException.class, () -> PgmqInsertListener.start(listening, List.of(QUEUE), queueName -> {
+			}, IGNORE_ERRORS));
+		}
+	}
+
+	@Test
 	void partitionedQueueWithDefaultsCanSendReadAndDrop() throws SQLException {
 		client.createPartitioned(PARTITIONED_QUEUE);
 		droppingAfterwards(PARTITIONED_QUEUE, () -> {
@@ -898,5 +997,12 @@ class PgMqJdbcClientTest {
 
 	private static List<Long> msgIds(List<MessageRecord> records) {
 		return records.stream().map(MessageRecord::msgId).toList();
+	}
+
+	private static void terminateBackendOf(Connection connection) throws SQLException {
+		int backendPid = connection.unwrap(PGConnection.class).getBackendPID();
+		try (Connection admin = dataSource.getConnection(); Statement statement = admin.createStatement()) {
+			statement.execute("SELECT pg_terminate_backend(" + backendPid + ")");
+		}
 	}
 }
