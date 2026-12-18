@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 import org.postgresql.ds.PGSimpleDataSource;
+import org.postgresql.util.PSQLState;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -260,6 +261,31 @@ class PgMqJdbcClientTest {
 		}
 
 		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	@Test
+	void queryTimeoutInsideOpenTransactionSurfacesTheCancellationNotTheAbortedTransaction() throws SQLException {
+		try (Connection connection = dataSource.getConnection()) {
+			connection.setAutoCommit(false);
+			PgmqJdbcClient transactionalClient = new PgmqJdbcClient(connection, 1);
+
+			SQLException thrown = assertThrows(SQLException.class, () -> transactionalClient.readWithPoll(QUEUE, 10, 1, 5, 100));
+
+			assertEquals(PSQLState.QUERY_CANCELED.getState(), thrown.getSQLState());
+
+			connection.rollback();
+		}
+	}
+
+	@Test
+	void queryTimeoutInAutocommitCancelsTheLongRunningStatement() throws SQLException {
+		try (Connection connection = dataSource.getConnection()) {
+			PgmqJdbcClient autocommitClient = new PgmqJdbcClient(connection, 1);
+
+			SQLException thrown = assertThrows(SQLException.class, () -> autocommitClient.readWithPoll(QUEUE, 10, 1, 5, 100));
+
+			assertEquals(PSQLState.QUERY_CANCELED.getState(), thrown.getSQLState());
+		}
 	}
 
 	private static List<Long> msgIds(List<MessageRecord> records) {
