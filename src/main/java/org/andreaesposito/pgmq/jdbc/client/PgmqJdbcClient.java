@@ -4,7 +4,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.SQLTransientException;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -21,22 +20,18 @@ import org.postgresql.util.PGobject;
 public class PgmqJdbcClient {
 
 	private final int queryTimeoutSeconds;
-	private final int maxRetries;
 
 	private final Connection connection;
 
 	public PgmqJdbcClient(Connection connection) {
-		this(connection, 0, 0);
+		this(connection, 0);
 	}
 
-	public PgmqJdbcClient(Connection connection, int queryTimeoutSeconds, int maxRetries) {
+	public PgmqJdbcClient(Connection connection, int queryTimeoutSeconds) {
 		this.connection = Objects.requireNonNull(connection, "Connection must not be null");
 		if (queryTimeoutSeconds < 0)
 			throw new IllegalArgumentException("timeout must be >= 0");
-		if (maxRetries < 0)
-			throw new IllegalArgumentException("maxRetries must be >= 0");
 		this.queryTimeoutSeconds = queryTimeoutSeconds;
-		this.maxRetries = maxRetries;
 	}
 
 	/* Sending Messages */
@@ -206,10 +201,6 @@ public class PgmqJdbcClient {
 	}
 
 	/* Client's internals */
-	private static interface SqlSupplier<T> {
-		T get() throws SQLException;
-	}
-
 	private static interface SqlExtractor<T> {
 		List<T> extract(ResultSet rs) throws SQLException;
 	}
@@ -231,48 +222,33 @@ public class PgmqJdbcClient {
 	};
 
 	private <T> List<T> executeQuery(SqlExtractor<T> extractor, String sqlTemplate, Object... params) throws SQLException {
-		return retrying(() -> {
-			try (PreparedStatement ps = connection.prepareStatement(sqlTemplate)) {
-				ps.setQueryTimeout(queryTimeoutSeconds);
-				for (int i = 0; i < params.length; i++) {
-					if (params[i] instanceof Json(String value)) {
-						PGobject pgObject = new PGobject();
-						pgObject.setType(Oid.toString(Oid.JSONB));
-						pgObject.setValue(value);
-						ps.setObject(i + 1, pgObject);
-					} else if (params[i] instanceof Json[] jsons) {
-						String[] values = Arrays.stream(jsons).map(Json::value).toArray(String[]::new);
-						ps.setArray(i + 1, connection.createArrayOf(Oid.toString(Oid.JSONB), values));
-					} else if (params[i] instanceof String text) {
-						PGobject pgObject = new PGobject();
-						pgObject.setType(Oid.toString(Oid.TEXT));
-						pgObject.setValue(text);
-						ps.setObject(i + 1, pgObject);
-					} else {
-						ps.setObject(i + 1, params[i]);
-					}
-				}
-				try (ResultSet rs = ps.executeQuery()) {
-					return extractor.extract(rs);
+		try (PreparedStatement ps = connection.prepareStatement(sqlTemplate)) {
+			ps.setQueryTimeout(queryTimeoutSeconds);
+			for (int i = 0; i < params.length; i++) {
+				if (params[i] instanceof Json(String value)) {
+					PGobject pgObject = new PGobject();
+					pgObject.setType(Oid.toString(Oid.JSONB));
+					pgObject.setValue(value);
+					ps.setObject(i + 1, pgObject);
+				} else if (params[i] instanceof Json[] jsons) {
+					String[] values = Arrays.stream(jsons).map(Json::value).toArray(String[]::new);
+					ps.setArray(i + 1, connection.createArrayOf(Oid.toString(Oid.JSONB), values));
+				} else if (params[i] instanceof String text) {
+					PGobject pgObject = new PGobject();
+					pgObject.setType(Oid.toString(Oid.TEXT));
+					pgObject.setValue(text);
+					ps.setObject(i + 1, pgObject);
+				} else {
+					ps.setObject(i + 1, params[i]);
 				}
 			}
-		});
+			try (ResultSet rs = ps.executeQuery()) {
+				return extractor.extract(rs);
+			}
+		}
 	}
 
 	private void executeQuery(String sqlTemplate, Object... params) throws SQLException {
 		executeQuery(rs -> null, sqlTemplate, params);
-	}
-
-	private <T> T retrying(SqlSupplier<T> fn) throws SQLException {
-		int tryCount = 0;
-		while (true) {
-			try {
-				return fn.get();
-			} catch (SQLTransientException transientEx) {
-				if (tryCount >= maxRetries || !connection.getAutoCommit())
-					throw transientEx;
-				tryCount++;
-			}
-		}
 	}
 }

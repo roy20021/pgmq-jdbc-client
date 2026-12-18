@@ -7,7 +7,6 @@ This means that if you already have a PostgreSQL + PGMQ setup, you can plug in t
 ## Features
 
 - Lightweight/Minimal dependencies: the aim is to keep it light, framework-agnostic, compatible with plain Java applications (no Spring, no heavy container).
-- Retry logic
 
 ## Getting Started
 
