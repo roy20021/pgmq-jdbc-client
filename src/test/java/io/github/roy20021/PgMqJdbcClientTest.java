@@ -1,4 +1,4 @@
-package org.andreaesposito.pgmq.jdbc.client;
+package io.github.roy20021;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -38,17 +38,6 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
-
-import io.github.roy20021.Json;
-import io.github.roy20021.MessageRecord;
-import io.github.roy20021.MetricResult;
-import io.github.roy20021.NotifyInsertThrottle;
-import io.github.roy20021.PgmqInsertListener;
-import io.github.roy20021.PgmqJdbcClient;
-import io.github.roy20021.QueueRecord;
-import io.github.roy20021.RoutingMatch;
-import io.github.roy20021.TopicBinding;
-import io.github.roy20021.TopicMessageId;
 
 @Testcontainers
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)

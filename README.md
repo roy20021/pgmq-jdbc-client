@@ -24,7 +24,7 @@ The library is published on Maven Central. If you are using Maven, in your pom.x
       <version>2.0.0</version>
     </dependency>
 
-No extra repository is needed. The Java package is `org.andreaesposito.pgmq.jdbc.client`.
+No extra repository is needed. The Java package is `io.github.roy20021`.
 
 Then, instantiate the client with the _current_ connection and use it:
 ````java
