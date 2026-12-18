@@ -1,4 +1,4 @@
-package org.andreaesposito.pgmq.jdbc.client;
+package io.github.roy20021;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
