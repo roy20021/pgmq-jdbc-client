@@ -181,6 +181,41 @@ public class PgmqJdbcClient {
 		executeQuery(sql, queueName);
 	}
 
+	public void createPartitioned(String queueName) throws SQLException {
+		String sql = "SELECT pgmq.create_partitioned(queue_name => ?)";
+		executeQuery(sql, queueName);
+	}
+
+	public void createPartitioned(String queueName, String partitionInterval, String retentionInterval) throws SQLException {
+		String sql = "SELECT pgmq.create_partitioned(queue_name => ?, partition_interval => ?, retention_interval => ?)";
+		executeQuery(sql, queueName, partitionInterval, retentionInterval);
+	}
+
+	public void createPartitioned(String queueName, String partitionInterval, String retentionInterval, int premake) throws SQLException {
+		String sql = "SELECT pgmq.create_partitioned(queue_name => ?, partition_interval => ?, retention_interval => ?, premake => ?)";
+		executeQuery(sql, queueName, partitionInterval, retentionInterval, premake);
+	}
+
+	public void convertArchivePartitioned(String queueName) throws SQLException {
+		String sql = "SELECT pgmq.convert_archive_partitioned(table_name => ?)";
+		executeQuery(sql, queueName);
+	}
+
+	public void convertArchivePartitioned(String queueName, String partitionInterval, String retentionInterval) throws SQLException {
+		String sql = "SELECT pgmq.convert_archive_partitioned(table_name => ?, partition_interval => ?, retention_interval => ?)";
+		executeQuery(sql, queueName, partitionInterval, retentionInterval);
+	}
+
+	public void convertArchivePartitioned(String queueName, String partitionInterval, String retentionInterval, int leadingPartition) throws SQLException {
+		String sql = "SELECT pgmq.convert_archive_partitioned(table_name => ?, partition_interval => ?, retention_interval => ?, leading_partition => ?)";
+		executeQuery(sql, queueName, partitionInterval, retentionInterval, leadingPartition);
+	}
+
+	public void validateQueueName(String queueName) throws SQLException {
+		String sql = "SELECT pgmq.validate_queue_name(queue_name => ?)";
+		executeQuery(sql, queueName);
+	}
+
 	public boolean drop(String queueName) throws SQLException {
 		String sql = "SELECT pgmq.drop_queue(queue_name => ?)";
 		return executeQuery(BOOLEAN_EXTRACTOR, sql, queueName).getFirst();

@@ -3,6 +3,7 @@ package org.andreaesposito.pgmq.jdbc.client;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -38,6 +39,7 @@ class PgMqJdbcClientTest {
 	private static PgmqJdbcClient client;
 	private static final String QUEUE = "test_queue";
 	private static final String OTHER_QUEUE = "other_queue";
+	private static final String PARTITIONED_QUEUE = "partitioned_queue";
 
 	@BeforeAll
 	static void setUpAll() throws SQLException {
@@ -48,6 +50,7 @@ class PgMqJdbcClientTest {
 		dataSource.setPortNumbers(new int[] { database.getFirstMappedPort() });
 
 		dataSource.getConnection().createStatement().execute("CREATE EXTENSION IF NOT EXISTS pgmq");
+		dataSource.getConnection().createStatement().execute("CREATE EXTENSION IF NOT EXISTS pg_partman");
 
 		client = new PgmqJdbcClient(dataSource.getConnection());
 	}
@@ -485,6 +488,99 @@ class PgMqJdbcClientTest {
 		}
 	}
 
+	@Test
+	void partitionedQueueWithDefaultsCanSendReadAndDrop() throws SQLException {
+		client.createPartitioned(PARTITIONED_QUEUE);
+		droppingAfterwards(PARTITIONED_QUEUE, () -> {
+			Long id = client.send(PARTITIONED_QUEUE, new Json("{\"partitioned\":true}")).getFirst();
+
+			assertEquals(List.of(id), msgIds(client.read(PARTITIONED_QUEUE, 10, 10)));
+			assertTrue(client.listQueues().stream().filter(queue -> queue.queueName().equals(PARTITIONED_QUEUE)).allMatch(QueueRecord::isPartitioned));
+		});
+		assertTrue(client.listQueues().stream().noneMatch(queue -> queue.queueName().equals(PARTITIONED_QUEUE)));
+	}
+
+	@Test
+	void partitionedQueueWithExplicitIntervalsCanSendAndRead() throws SQLException {
+		client.createPartitioned(PARTITIONED_QUEUE, "1 day", "7 days");
+		droppingAfterwards(PARTITIONED_QUEUE, () -> {
+			Long id = client.send(PARTITIONED_QUEUE, new Json("{\"partitioned\":true}")).getFirst();
+
+			assertEquals(List.of(id), msgIds(client.read(PARTITIONED_QUEUE, 10, 10)));
+		});
+	}
+
+	@Test
+	void partitionedQueueWithPremakeCanSendAndRead() throws SQLException {
+		client.createPartitioned(PARTITIONED_QUEUE, "100", "1000", 2);
+		droppingAfterwards(PARTITIONED_QUEUE, () -> {
+			Long id = client.send(PARTITIONED_QUEUE, new Json("{\"partitioned\":true}")).getFirst();
+
+			assertEquals(List.of(id), msgIds(client.read(PARTITIONED_QUEUE, 10, 10)));
+		});
+	}
+
+	@Test
+	void archiveConvertedToPartitionedWithDefaultsKeepsArchiving() throws SQLException {
+		withQueue("convert_default_queue", () -> {
+			client.convertArchivePartitioned("convert_default_queue");
+
+			assertArchivesSentMessage("convert_default_queue");
+		});
+	}
+
+	@Test
+	void archiveConvertedToPartitionedWithExplicitIntervalsKeepsArchiving() throws SQLException {
+		withQueue("convert_explicit_queue", () -> {
+			client.convertArchivePartitioned("convert_explicit_queue", "1 day", "7 days");
+
+			assertArchivesSentMessage("convert_explicit_queue");
+		});
+	}
+
+	@Test
+	void archiveConvertedToPartitionedWithLeadingPartitionKeepsArchiving() throws SQLException {
+		withQueue("convert_leading_queue", () -> {
+			client.convertArchivePartitioned("convert_leading_queue", "100", "1000", 2);
+
+			assertArchivesSentMessage("convert_leading_queue");
+		});
+	}
+
+	@Test
+	void queueNameLongerThan47CharactersIsRejected() throws SQLException {
+		client.validateQueueName("q".repeat(47));
+
+		assertThrows(SQLException.class, () -> client.validateQueueName("q".repeat(48)));
+	}
+
+	@Test
+	void metricsOfPartitionedQueueExposeDefaultPartitionLength() throws SQLException {
+		client.createPartitioned(PARTITIONED_QUEUE);
+		droppingAfterwards(PARTITIONED_QUEUE, () -> assertEquals(0L, client.metrics(PARTITIONED_QUEUE).defaultPartitionLength()));
+	}
+
+	@Test
+	void metricsOfNonPartitionedQueueHaveNoDefaultPartitionLength() throws SQLException {
+		assertNull(client.metrics(QUEUE).defaultPartitionLength());
+	}
+
+	@Test
+	void queueLengthCountsWaitingAndInFlightMessages() throws SQLException {
+		client.sendBatch(QUEUE, new Json[] { new Json("{\"m\":1}"), new Json("{\"m\":2}") });
+		client.read(QUEUE, 60, 1);
+
+		MetricResult metrics = client.metrics(QUEUE);
+
+		assertEquals(2, metrics.queueLength());
+		assertEquals(1, metrics.queueVisibleLength());
+	}
+
+	private static void assertArchivesSentMessage(String queueName) throws SQLException {
+		Long id = client.send(queueName, new Json("{\"archive\":\"me\"}")).getFirst();
+		assertTrue(client.archive(queueName, id));
+	}
+
 	private static List<Long> sentIdsTo(String queueName, List<TopicMessageId> sent) {
 		return sent.stream().filter(id -> id.queueName().equals(queueName)).map(TopicMessageId::msgId).toList();
 	}
@@ -495,6 +591,10 @@ class PgMqJdbcClientTest {
 
 	private static void withQueue(String queueName, SqlAction action) throws SQLException {
 		client.create(queueName);
+		droppingAfterwards(queueName, action);
+	}
+
+	private static void droppingAfterwards(String queueName, SqlAction action) throws SQLException {
 		try {
 			action.run();
 		} finally {
