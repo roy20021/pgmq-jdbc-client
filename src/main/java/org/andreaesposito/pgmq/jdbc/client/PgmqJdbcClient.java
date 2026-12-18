@@ -86,22 +86,19 @@ public class PgmqJdbcClient {
 	}
 
 	public List<Long> sendBatch(String queueName, Json[] msgs, Json[] headers) throws SQLException {
-		if (msgs.length != headers.length)
-			throw new IllegalArgumentException("msgs and headers must be the same length");
+		requireSameLength(msgs, headers);
 		String sql = "SELECT pgmq.send_batch(queue_name => ?, msgs => ?, headers => ?)";
 		return executeQuery(LONG_EXTRACTOR, sql, queueName, msgs, headers);
 	}
 
 	public List<Long> sendBatch(String queueName, Json[] msgs, Json[] headers, int delay) throws SQLException {
-		if (msgs.length != headers.length)
-			throw new IllegalArgumentException("msgs and headers must be the same length");
+		requireSameLength(msgs, headers);
 		String sql = "SELECT pgmq.send_batch(queue_name => ?, msgs => ?, headers => ?, delay => ?)";
 		return executeQuery(LONG_EXTRACTOR, sql, queueName, msgs, headers, delay);
 	}
 
 	public List<Long> sendBatch(String queueName, Json[] msgs, Json[] headers, OffsetDateTime delay) throws SQLException {
-		if (msgs.length != headers.length)
-			throw new IllegalArgumentException("msgs and headers must be the same length");
+		requireSameLength(msgs, headers);
 		String sql = "SELECT pgmq.send_batch(queue_name => ?, msgs => ?, headers => ?, delay => ?)";
 		return executeQuery(LONG_EXTRACTOR, sql, queueName, msgs, headers, delay);
 	}
@@ -205,6 +202,90 @@ public class PgmqJdbcClient {
 		return executeQuery(MessageRecord::extract, sql, queueName, msgId, visibilityTimeoutSeconds).stream().findFirst();
 	}
 
+	/* Topics */
+	public void bindTopic(String pattern, String queueName) throws SQLException {
+		String sql = "SELECT pgmq.bind_topic(pattern => ?, queue_name => ?)";
+		executeQuery(sql, pattern, queueName);
+	}
+
+	public boolean unbindTopic(String pattern, String queueName) throws SQLException {
+		String sql = "SELECT pgmq.unbind_topic(pattern => ?, queue_name => ?)";
+		return executeQuery(BOOLEAN_EXTRACTOR, sql, pattern, queueName).getFirst();
+	}
+
+	public int sendTopic(String routingKey, Json msg) throws SQLException {
+		String sql = "SELECT pgmq.send_topic(routing_key => ?, msg => ?)";
+		return executeQuery(INTEGER_EXTRACTOR, sql, routingKey, msg).getFirst();
+	}
+
+	public int sendTopic(String routingKey, Json msg, int delay) throws SQLException {
+		String sql = "SELECT pgmq.send_topic(routing_key => ?, msg => ?, delay => ?)";
+		return executeQuery(INTEGER_EXTRACTOR, sql, routingKey, msg, delay).getFirst();
+	}
+
+	public int sendTopic(String routingKey, Json msg, Json headers, int delay) throws SQLException {
+		String sql = "SELECT pgmq.send_topic(routing_key => ?, msg => ?, headers => ?, delay => ?)";
+		return executeQuery(INTEGER_EXTRACTOR, sql, routingKey, msg, headers, delay).getFirst();
+	}
+
+	public List<TopicMessageId> sendBatchTopic(String routingKey, Json[] msgs) throws SQLException {
+		String sql = "SELECT * FROM pgmq.send_batch_topic(routing_key => ?, msgs => ?)";
+		return executeQuery(TopicMessageId::extract, sql, routingKey, msgs);
+	}
+
+	public List<TopicMessageId> sendBatchTopic(String routingKey, Json[] msgs, int delay) throws SQLException {
+		String sql = "SELECT * FROM pgmq.send_batch_topic(routing_key => ?, msgs => ?, delay => ?)";
+		return executeQuery(TopicMessageId::extract, sql, routingKey, msgs, delay);
+	}
+
+	public List<TopicMessageId> sendBatchTopic(String routingKey, Json[] msgs, OffsetDateTime delay) throws SQLException {
+		String sql = "SELECT * FROM pgmq.send_batch_topic(routing_key => ?, msgs => ?, delay => ?)";
+		return executeQuery(TopicMessageId::extract, sql, routingKey, msgs, delay);
+	}
+
+	public List<TopicMessageId> sendBatchTopic(String routingKey, Json[] msgs, Json[] headers) throws SQLException {
+		requireSameLength(msgs, headers);
+		String sql = "SELECT * FROM pgmq.send_batch_topic(routing_key => ?, msgs => ?, headers => ?)";
+		return executeQuery(TopicMessageId::extract, sql, routingKey, msgs, headers);
+	}
+
+	public List<TopicMessageId> sendBatchTopic(String routingKey, Json[] msgs, Json[] headers, int delay) throws SQLException {
+		requireSameLength(msgs, headers);
+		String sql = "SELECT * FROM pgmq.send_batch_topic(routing_key => ?, msgs => ?, headers => ?, delay => ?)";
+		return executeQuery(TopicMessageId::extract, sql, routingKey, msgs, headers, delay);
+	}
+
+	public List<TopicMessageId> sendBatchTopic(String routingKey, Json[] msgs, Json[] headers, OffsetDateTime delay) throws SQLException {
+		requireSameLength(msgs, headers);
+		String sql = "SELECT * FROM pgmq.send_batch_topic(routing_key => ?, msgs => ?, headers => ?, delay => ?)";
+		return executeQuery(TopicMessageId::extract, sql, routingKey, msgs, headers, delay);
+	}
+
+	public List<TopicBinding> listTopicBindings() throws SQLException {
+		String sql = "SELECT * FROM pgmq.list_topic_bindings()";
+		return executeQuery(TopicBinding::extract, sql);
+	}
+
+	public List<TopicBinding> listTopicBindings(String queueName) throws SQLException {
+		String sql = "SELECT * FROM pgmq.list_topic_bindings(queue_name => ?)";
+		return executeQuery(TopicBinding::extract, sql, queueName);
+	}
+
+	public List<RoutingMatch> testRouting(String routingKey) throws SQLException {
+		String sql = "SELECT * FROM pgmq.test_routing(routing_key => ?)";
+		return executeQuery(RoutingMatch::extract, sql, routingKey);
+	}
+
+	public void validateRoutingKey(String routingKey) throws SQLException {
+		String sql = "SELECT pgmq.validate_routing_key(routing_key => ?)";
+		executeQuery(sql, routingKey);
+	}
+
+	public void validateTopicPattern(String pattern) throws SQLException {
+		String sql = "SELECT pgmq.validate_topic_pattern(pattern => ?)";
+		executeQuery(sql, pattern);
+	}
+
 	/* Client's internals */
 	private static interface SqlSupplier<T> {
 		T get() throws SQLException;
@@ -214,21 +295,30 @@ public class PgmqJdbcClient {
 		List<T> extract(ResultSet rs) throws SQLException;
 	}
 
-	private static final SqlExtractor<Long> LONG_EXTRACTOR = rs -> {
-		List<Long> results = new ArrayList<>();
-		while (rs.next()) {
-			results.add(rs.getLong(1));
-		}
-		return results;
-	};
+	private static interface SqlColumnReader<T> {
+		T read(ResultSet rs, int columnIndex) throws SQLException;
+	}
 
-	private static final SqlExtractor<Boolean> BOOLEAN_EXTRACTOR = rs -> {
-		List<Boolean> results = new ArrayList<>();
-		while (rs.next()) {
-			results.add(rs.getBoolean(1));
-		}
-		return results;
-	};
+	private static <T> SqlExtractor<T> firstColumnExtractor(SqlColumnReader<T> columnReader) {
+		return rs -> {
+			List<T> results = new ArrayList<>();
+			while (rs.next()) {
+				results.add(columnReader.read(rs, 1));
+			}
+			return results;
+		};
+	}
+
+	private static final SqlExtractor<Long> LONG_EXTRACTOR = firstColumnExtractor(ResultSet::getLong);
+
+	private static final SqlExtractor<Integer> INTEGER_EXTRACTOR = firstColumnExtractor(ResultSet::getInt);
+
+	private static final SqlExtractor<Boolean> BOOLEAN_EXTRACTOR = firstColumnExtractor(ResultSet::getBoolean);
+
+	private static void requireSameLength(Json[] msgs, Json[] headers) {
+		if (msgs.length != headers.length)
+			throw new IllegalArgumentException("msgs and headers must be the same length");
+	}
 
 	private <T> List<T> executeQuery(SqlExtractor<T> extractor, String sqlTemplate, Object... params) throws SQLException {
 		return retrying(() -> {

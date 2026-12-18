@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
 
@@ -35,6 +36,7 @@ class PgMqJdbcClientTest {
 	private static PGSimpleDataSource dataSource;
 	private static PgmqJdbcClient client;
 	private static final String QUEUE = "test_queue";
+	private static final String OTHER_QUEUE = "other_queue";
 
 	@BeforeAll
 	static void setUpAll() throws SQLException {
@@ -260,6 +262,162 @@ class PgMqJdbcClientTest {
 		}
 
 		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	@Test
+	void boundTopicIsListedGloballyAndForItsQueue() throws SQLException {
+		client.bindTopic("orders.*", QUEUE);
+
+		List<TopicBinding> all = client.listTopicBindings();
+		List<TopicBinding> forQueue = client.listTopicBindings(QUEUE);
+
+		assertEquals(List.of("orders.*"), all.stream().map(TopicBinding::pattern).toList());
+		assertEquals(QUEUE, forQueue.getFirst().queueName());
+		assertNotNull(forQueue.getFirst().boundAt());
+		assertNotNull(forQueue.getFirst().compiledRegex());
+	}
+
+	@Test
+	void unboundTopicIsNoLongerListed() throws SQLException {
+		client.bindTopic("orders.*", QUEUE);
+
+		assertTrue(client.unbindTopic("orders.*", QUEUE));
+
+		assertTrue(client.listTopicBindings(QUEUE).isEmpty());
+		assertFalse(client.unbindTopic("orders.*", QUEUE));
+	}
+
+	@Test
+	void sendTopicReachesEveryBoundQueue() throws SQLException {
+		withQueue(OTHER_QUEUE, () -> {
+			client.bindTopic("orders.*", QUEUE);
+			client.bindTopic("orders.#", OTHER_QUEUE);
+
+			int reached = client.sendTopic("orders.created", new Json("{\"id\":1}"));
+
+			assertEquals(2, reached);
+			assertEquals(1, client.read(QUEUE, 10, 10).size());
+			assertEquals(1, client.read(OTHER_QUEUE, 10, 10).size());
+		});
+	}
+
+	@Test
+	void sendTopicWithDelayHidesTheMessageUntilTheDelayElapses() throws SQLException {
+		client.bindTopic("orders.*", QUEUE);
+
+		int reached = client.sendTopic("orders.created", new Json("{\"id\":1}"), 60);
+
+		assertEquals(1, reached);
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	@Test
+	void sendTopicWithHeadersDeliversThem() throws SQLException {
+		client.bindTopic("orders.*", QUEUE);
+
+		client.sendTopic("orders.created", new Json("{\"id\":1}"), new Json("{\"source\":\"test\"}"), 0);
+
+		assertEquals("{\"source\": \"test\"}", client.read(QUEUE, 10, 1).getFirst().headers().value());
+	}
+
+	@Test
+	void sendTopicWithoutMatchingBindingReachesNoQueue() throws SQLException {
+		client.bindTopic("orders.*", QUEUE);
+
+		assertEquals(0, client.sendTopic("invoices.created", new Json("{\"id\":1}")));
+	}
+
+	@Test
+	void sendBatchTopicReturnsEveryEnqueuedCopy() throws SQLException {
+		withQueue(OTHER_QUEUE, () -> {
+			client.bindTopic("orders.*", QUEUE);
+			client.bindTopic("orders.*", OTHER_QUEUE);
+
+			List<TopicMessageId> sent = client.sendBatchTopic("orders.created", new Json[] { new Json("{\"id\":1}"), new Json("{\"id\":2}") });
+
+			assertEquals(List.of(OTHER_QUEUE, OTHER_QUEUE, QUEUE, QUEUE), sent.stream().map(TopicMessageId::queueName).toList());
+			assertEquals(sentIdsTo(QUEUE, sent), msgIds(client.read(QUEUE, 10, 10)));
+			assertEquals(sentIdsTo(OTHER_QUEUE, sent), msgIds(client.read(OTHER_QUEUE, 10, 10)));
+		});
+	}
+
+	@Test
+	void sendBatchTopicWithHeadersDeliversThem() throws SQLException {
+		client.bindTopic("orders.*", QUEUE);
+
+		client.sendBatchTopic("orders.created", new Json[] { new Json("{\"id\":1}") }, new Json[] { new Json("{\"source\":\"test\"}") });
+
+		assertEquals("{\"source\": \"test\"}", client.read(QUEUE, 10, 1).getFirst().headers().value());
+	}
+
+	@Test
+	void sendBatchTopicWithMismatchedHeadersThrows() {
+		Json[] msgs = { new Json("{\"id\":1}") };
+		Json[] headers = { new Json("{\"h\":1}"), new Json("{\"h\":2}") };
+
+		assertThrows(IllegalArgumentException.class, () -> client.sendBatchTopic("orders.created", msgs, headers));
+		assertThrows(IllegalArgumentException.class, () -> client.sendBatchTopic("orders.created", msgs, headers, 0));
+		assertThrows(IllegalArgumentException.class, () -> client.sendBatchTopic("orders.created", msgs, headers, OffsetDateTime.now()));
+	}
+
+	@Test
+	void sendBatchTopicWithDelayHidesMessagesUntilTheDelayElapses() throws SQLException {
+		client.bindTopic("orders.*", QUEUE);
+		Json[] msgs = { new Json("{\"id\":1}") };
+		Json[] headers = { new Json("{\"h\":1}") };
+		OffsetDateTime inOneMinute = OffsetDateTime.now().plusMinutes(1);
+
+		client.sendBatchTopic("orders.created", msgs, 60);
+		client.sendBatchTopic("orders.created", msgs, inOneMinute);
+		client.sendBatchTopic("orders.created", msgs, headers, 60);
+		List<TopicMessageId> sent = client.sendBatchTopic("orders.created", msgs, headers, inOneMinute);
+
+		assertEquals(1, sent.size());
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	@Test
+	void testRoutingReturnsMatchingBindingsWithoutSending() throws SQLException {
+		client.bindTopic("orders.*", QUEUE);
+		client.bindTopic("invoices.*", QUEUE);
+
+		List<RoutingMatch> matches = client.testRouting("orders.created");
+
+		assertEquals(List.of("orders.*"), matches.stream().map(RoutingMatch::pattern).toList());
+		assertEquals(QUEUE, matches.getFirst().queueName());
+		assertNotNull(matches.getFirst().compiledRegex());
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	@Test
+	void validRoutingKeyIsAcceptedAndInvalidOneRejected() throws SQLException {
+		client.validateRoutingKey("orders.created");
+
+		assertThrows(SQLException.class, () -> client.validateRoutingKey("orders.*"));
+	}
+
+	@Test
+	void validTopicPatternIsAcceptedAndInvalidOneRejected() throws SQLException {
+		client.validateTopicPattern("orders.#");
+
+		assertThrows(SQLException.class, () -> client.validateTopicPattern("orders..created"));
+	}
+
+	private static List<Long> sentIdsTo(String queueName, List<TopicMessageId> sent) {
+		return sent.stream().filter(id -> id.queueName().equals(queueName)).map(TopicMessageId::msgId).toList();
+	}
+
+	private interface SqlAction {
+		void run() throws SQLException;
+	}
+
+	private static void withQueue(String queueName, SqlAction action) throws SQLException {
+		client.create(queueName);
+		try {
+			action.run();
+		} finally {
+			client.drop(queueName);
+		}
 	}
 
 	private static List<Long> msgIds(List<MessageRecord> records) {
