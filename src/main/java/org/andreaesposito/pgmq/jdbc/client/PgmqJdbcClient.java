@@ -76,7 +76,7 @@ public class PgmqJdbcClient {
 	}
 
 	public List<Long> sendBatch(String queueName, Json[] msgs, int delay) throws SQLException {
-		String sql = "SELECT pgmq.send(queue_name => ?, msgs => ?, delay => ?)";
+		String sql = "SELECT pgmq.send_batch(queue_name => ?, msgs => ?, delay => ?)";
 		return executeQuery(LONG_EXTRACTOR, sql, queueName, msgs, delay);
 	}
 
@@ -107,19 +107,34 @@ public class PgmqJdbcClient {
 	}
 
 	/* Reading Messages */
+	public List<MessageRecord> read(String queueName, int visibilityTimeoutSeconds, int qty) throws SQLException {
+		String sql = "SELECT msg_id, read_ct, enqueued_at, vt, headers, message FROM pgmq.read(queue_name => ?, vt => ?, qty => ?)";
+		return executeQuery(MessageRecord::extract, sql, queueName, visibilityTimeoutSeconds, qty);
+	}
+
 	public List<MessageRecord> read(String queueName, int visibilityTimeoutSeconds, int qty, Json conditional) throws SQLException {
 		String sql = "SELECT msg_id, read_ct, enqueued_at, vt, headers, message FROM pgmq.read(queue_name => ?, vt => ?, qty => ?, conditional => ?)";
 		return executeQuery(MessageRecord::extract, sql, queueName, visibilityTimeoutSeconds, qty, conditional);
 	}
 
-	public List<MessageRecord> readWithPoll(String queueName, int visibilityTimeoutSeconds, int qty, int maxPollSeconds, int pollIntervalMs, Json conditional) throws SQLException {
-		String sql = "SELECT msg_id, read_ct, enqueued_at, vt, headers, message FROM pgmq.read_with_poll(queue_name => ?, vt => ?, qty => ?, max_poll_seconds => ?, poll_interval_ms => ?, conditional => ?)";
-		return executeQuery(MessageRecord::extract, sql, queueName, visibilityTimeoutSeconds, qty, maxPollSeconds, pollIntervalMs, conditional);
+	public List<MessageRecord> readWithPoll(String queueName, int visibilityTimeoutSeconds, int qty) throws SQLException {
+		String sql = "SELECT msg_id, read_ct, enqueued_at, vt, headers, message FROM pgmq.read_with_poll(queue_name => ?, vt => ?, qty => ?)";
+		return executeQuery(MessageRecord::extract, sql, queueName, visibilityTimeoutSeconds, qty);
 	}
 
 	public List<MessageRecord> readWithPoll(String queueName, int visibilityTimeoutSeconds, int qty, Json conditional) throws SQLException {
 		String sql = "SELECT msg_id, read_ct, enqueued_at, vt, headers, message FROM pgmq.read_with_poll(queue_name => ?, vt => ?, qty => ?, conditional => ?)";
 		return executeQuery(MessageRecord::extract, sql, queueName, visibilityTimeoutSeconds, qty, conditional);
+	}
+
+	public List<MessageRecord> readWithPoll(String queueName, int visibilityTimeoutSeconds, int qty, int maxPollSeconds, int pollIntervalMs) throws SQLException {
+		String sql = "SELECT msg_id, read_ct, enqueued_at, vt, headers, message FROM pgmq.read_with_poll(queue_name => ?, vt => ?, qty => ?, max_poll_seconds => ?, poll_interval_ms => ?)";
+		return executeQuery(MessageRecord::extract, sql, queueName, visibilityTimeoutSeconds, qty, maxPollSeconds, pollIntervalMs);
+	}
+
+	public List<MessageRecord> readWithPoll(String queueName, int visibilityTimeoutSeconds, int qty, int maxPollSeconds, int pollIntervalMs, Json conditional) throws SQLException {
+		String sql = "SELECT msg_id, read_ct, enqueued_at, vt, headers, message FROM pgmq.read_with_poll(queue_name => ?, vt => ?, qty => ?, max_poll_seconds => ?, poll_interval_ms => ?, conditional => ?)";
+		return executeQuery(MessageRecord::extract, sql, queueName, visibilityTimeoutSeconds, qty, maxPollSeconds, pollIntervalMs, conditional);
 	}
 
 	public Optional<MessageRecord> pop(String queueName) throws SQLException {

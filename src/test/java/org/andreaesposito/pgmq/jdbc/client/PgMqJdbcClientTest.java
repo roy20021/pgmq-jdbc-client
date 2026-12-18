@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Optional;
@@ -29,22 +30,23 @@ class PgMqJdbcClientTest {
 
 	@SuppressWarnings("resource")
 	@Container
-	public static GenericContainer<?> database = new GenericContainer<>(DockerImageName.parse("ghcr.io/pgmq/pg17-pgmq:v1.6.1")).withEnv("POSTGRES_PASSWORD", "postgres").withExposedPorts(5432);
+	public static GenericContainer<?> database = new GenericContainer<>(DockerImageName.parse("ghcr.io/pgmq/pg17-pgmq:v1.13.2")).withEnv("POSTGRES_PASSWORD", "postgres").withExposedPorts(5432);
 
+	private static PGSimpleDataSource dataSource;
 	private static PgmqJdbcClient client;
 	private static final String QUEUE = "test_queue";
 
 	@BeforeAll
 	static void setUpAll() throws SQLException {
-		PGSimpleDataSource ds = new PGSimpleDataSource();
-		ds.setServerNames(new String[] { database.getHost() });
-		ds.setUser("postgres");
-		ds.setPassword("postgres");
-		ds.setPortNumbers(new int[] { database.getFirstMappedPort() });
+		dataSource = new PGSimpleDataSource();
+		dataSource.setServerNames(new String[] { database.getHost() });
+		dataSource.setUser("postgres");
+		dataSource.setPassword("postgres");
+		dataSource.setPortNumbers(new int[] { database.getFirstMappedPort() });
 
-		ds.getConnection().createStatement().execute("CREATE EXTENSION IF NOT EXISTS pgmq");
+		dataSource.getConnection().createStatement().execute("CREATE EXTENSION IF NOT EXISTS pgmq");
 
-		client = new PgmqJdbcClient(ds.getConnection());
+		client = new PgmqJdbcClient(dataSource.getConnection());
 	}
 
 	@BeforeEach
@@ -180,5 +182,87 @@ class PgMqJdbcClientTest {
 		List<MessageRecord> recs = client.readWithPoll(QUEUE, 10, 1, 4, 100, null);
 		assertFalse(recs.isEmpty());
 		assertEquals(id, recs.get(0).msgId());
+	}
+
+	@Test
+	void sendBatchWithDelayInSecondsHidesMessagesUntilTheDelayElapses() throws SQLException {
+		Json[] msgs = { new Json("{\"m1\":1}"), new Json("{\"m2\":2}") };
+
+		List<Long> ids = client.sendBatch(QUEUE, msgs, 60);
+
+		assertEquals(2, ids.size());
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	@Test
+	void readWithoutFilterReturnsVisibleMessages() throws SQLException {
+		Long id = client.send(QUEUE, new Json("{\"any\":\"message\"}")).getFirst();
+
+		List<MessageRecord> read = client.read(QUEUE, 10, 1);
+
+		assertEquals(List.of(id), msgIds(read));
+	}
+
+	@Test
+	void readWithPollWithoutFilterWaitsForDelayedMessages() throws SQLException {
+		Long id = client.send(QUEUE, new Json("{\"poll\":\"unfiltered\"}"), 1).getFirst();
+
+		List<MessageRecord> read = client.readWithPoll(QUEUE, 10, 1);
+
+		assertEquals(List.of(id), msgIds(read));
+	}
+
+	@Test
+	void readWithPollWithoutFilterGivesUpAfterMaxPollSeconds() throws SQLException {
+		client.send(QUEUE, new Json("{\"poll\":\"too-late\"}"), 3);
+
+		List<MessageRecord> read = client.readWithPoll(QUEUE, 10, 1, 1, 100);
+
+		assertTrue(read.isEmpty());
+	}
+
+	@Test
+	void filteredReadReturnsOnlyMatchingMessages() throws SQLException {
+		client.send(QUEUE, new Json("{\"kind\":\"other\"}"));
+		Long wanted = client.send(QUEUE, new Json("{\"kind\":\"wanted\"}")).getFirst();
+
+		List<MessageRecord> read = client.read(QUEUE, 10, 10, new Json("{\"kind\":\"wanted\"}"));
+
+		assertEquals(List.of(wanted), msgIds(read));
+	}
+
+	@Test
+	void filteredReadWithPollReturnsOnlyMatchingMessages() throws SQLException {
+		client.send(QUEUE, new Json("{\"kind\":\"other\"}"));
+		Long wanted = client.send(QUEUE, new Json("{\"kind\":\"wanted\"}")).getFirst();
+
+		List<MessageRecord> read = client.readWithPoll(QUEUE, 10, 10, new Json("{\"kind\":\"wanted\"}"));
+
+		assertEquals(List.of(wanted), msgIds(read));
+	}
+
+	@Test
+	void filteredReadWithPollAndTimingReturnsOnlyMatchingMessages() throws SQLException {
+		client.send(QUEUE, new Json("{\"kind\":\"other\"}"));
+		Long wanted = client.send(QUEUE, new Json("{\"kind\":\"wanted\"}")).getFirst();
+
+		List<MessageRecord> read = client.readWithPoll(QUEUE, 10, 10, 1, 100, new Json("{\"kind\":\"wanted\"}"));
+
+		assertEquals(List.of(wanted), msgIds(read));
+	}
+
+	@Test
+	void messageSentInRolledBackTransactionIsNeverReadable() throws SQLException {
+		try (Connection connection = dataSource.getConnection()) {
+			connection.setAutoCommit(false);
+			new PgmqJdbcClient(connection).send(QUEUE, new Json("{\"rolled\":\"back\"}"));
+			connection.rollback();
+		}
+
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	private static List<Long> msgIds(List<MessageRecord> records) {
+		return records.stream().map(MessageRecord::msgId).toList();
 	}
 }
