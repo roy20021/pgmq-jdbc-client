@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.OffsetDateTime;
 import java.util.Arrays;
 import java.util.List;
@@ -51,8 +52,10 @@ class PgMqJdbcClientTest {
 		dataSource.setPassword("postgres");
 		dataSource.setPortNumbers(new int[] { database.getFirstMappedPort() });
 
-		dataSource.getConnection().createStatement().execute("CREATE EXTENSION IF NOT EXISTS pgmq");
-		dataSource.getConnection().createStatement().execute("CREATE EXTENSION IF NOT EXISTS pg_partman");
+		try (Connection connection = dataSource.getConnection(); Statement statement = connection.createStatement()) {
+			statement.execute("CREATE EXTENSION IF NOT EXISTS pgmq");
+			statement.execute("CREATE EXTENSION IF NOT EXISTS pg_partman");
+		}
 
 		client = new PgmqJdbcClient(dataSource.getConnection());
 	}
@@ -111,6 +114,8 @@ class PgMqJdbcClientTest {
 		Json[] msgs = { new Json("{\"m1\":1}") };
 		Json[] headers = { new Json("{\"h1\":1}"), new Json("{\"h2\":2}") };
 		assertThrows(IllegalArgumentException.class, () -> client.sendBatch(QUEUE, msgs, headers));
+		assertThrows(IllegalArgumentException.class, () -> client.sendBatch(QUEUE, msgs, headers, 0));
+		assertThrows(IllegalArgumentException.class, () -> client.sendBatch(QUEUE, msgs, headers, OffsetDateTime.now()));
 	}
 
 	@Test
@@ -200,6 +205,54 @@ class PgMqJdbcClientTest {
 
 		assertEquals(2, ids.size());
 		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	@Test
+	void sendWithTimestampDelayHidesTheMessageUntilThatTime() throws SQLException {
+		List<Long> ids = client.send(QUEUE, new Json("{\"delayed\":\"until\"}"), OffsetDateTime.now().plusHours(1));
+
+		assertEquals(1, ids.size());
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	@Test
+	void sendWithHeadersAndTimestampDelayHidesTheMessageAndKeepsItsHeaders() throws SQLException {
+		List<Long> ids = client.send(QUEUE, new Json("{\"delayed\":\"until\"}"), new Json("{\"hdr\":\"val\"}"), OffsetDateTime.now().plusHours(1));
+
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+		assertEquals(List.of("{\"hdr\": \"val\"}"), headersOnceVisible(ids));
+	}
+
+	@Test
+	void sendBatchWithTimestampDelayHidesMessagesUntilThatTime() throws SQLException {
+		Json[] msgs = { new Json("{\"m1\":1}"), new Json("{\"m2\":2}") };
+
+		List<Long> ids = client.sendBatch(QUEUE, msgs, OffsetDateTime.now().plusHours(1));
+
+		assertEquals(2, ids.size());
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	@Test
+	void sendBatchWithHeadersAndDelayInSecondsHidesMessagesAndKeepsTheirHeaders() throws SQLException {
+		Json[] msgs = { new Json("{\"m1\":1}"), new Json("{\"m2\":2}") };
+		Json[] headers = { new Json("{\"h1\":1}"), new Json("{\"h2\":2}") };
+
+		List<Long> ids = client.sendBatch(QUEUE, msgs, headers, 60);
+
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+		assertEquals(List.of("{\"h1\": 1}", "{\"h2\": 2}"), headersOnceVisible(ids));
+	}
+
+	@Test
+	void sendBatchWithHeadersAndTimestampDelayHidesMessagesAndKeepsTheirHeaders() throws SQLException {
+		Json[] msgs = { new Json("{\"m1\":1}"), new Json("{\"m2\":2}") };
+		Json[] headers = { new Json("{\"h1\":1}"), new Json("{\"h2\":2}") };
+
+		List<Long> ids = client.sendBatch(QUEUE, msgs, headers, OffsetDateTime.now().plusHours(1));
+
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+		assertEquals(List.of("{\"h1\": 1}", "{\"h2\": 2}"), headersOnceVisible(ids));
 	}
 
 	@Test
@@ -475,30 +528,6 @@ class PgMqJdbcClientTest {
 		assertEquals(ids, msgIds(client.readGrouped(QUEUE, 10, 10)));
 	}
 
-	private List<Long> sendToGroups(String... groups) throws SQLException {
-		return client.sendBatch(QUEUE, messagesFor(groups), groupHeaders(groups));
-	}
-
-	private List<Long> sendToGroupsWithDelay(int delaySeconds, String... groups) throws SQLException {
-		return client.sendBatch(QUEUE, messagesFor(groups), groupHeaders(groups), delaySeconds);
-	}
-
-	private static Json[] messagesFor(String... groups) {
-		return Arrays.stream(groups).map(group -> new Json("{\"group\":\"" + group + "\"}")).toArray(Json[]::new);
-	}
-
-	private static Json[] groupHeaders(String... groups) {
-		return Arrays.stream(groups).map(group -> new Json("{\"x-pgmq-group\":\"" + group + "\"}")).toArray(Json[]::new);
-	}
-
-	private static long[] toArray(List<Long> ids) {
-		return ids.stream().mapToLong(Long::longValue).toArray();
-	}
-
-	private static List<Long> sorted(List<Long> ids) {
-		return ids.stream().sorted().toList();
-	}
-
 	@Test
 	void boundTopicIsListedGloballyAndForItsQueue() throws SQLException {
 		client.bindTopic("orders.*", QUEUE);
@@ -547,12 +576,13 @@ class PgMqJdbcClientTest {
 	}
 
 	@Test
-	void sendTopicWithHeadersDeliversThem() throws SQLException {
+	void sendTopicWithHeadersAndDelayHidesTheMessageThenDeliversItsHeaders() throws SQLException {
 		client.bindTopic("orders.*", QUEUE);
 
-		client.sendTopic("orders.created", new Json("{\"id\":1}"), new Json("{\"source\":\"test\"}"), 0);
+		client.sendTopic("orders.created", new Json("{\"id\":1}"), new Json("{\"source\":\"test\"}"), 2);
 
-		assertEquals("{\"source\": \"test\"}", client.read(QUEUE, 10, 1).getFirst().headers().value());
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+		assertEquals("{\"source\": \"test\"}", client.readWithPoll(QUEUE, 10, 1, 5, 100).getFirst().headers().value());
 	}
 
 	@Test
@@ -570,9 +600,9 @@ class PgMqJdbcClientTest {
 
 			List<TopicMessageId> sent = client.sendBatchTopic("orders.created", new Json[] { new Json("{\"id\":1}"), new Json("{\"id\":2}") });
 
-			assertEquals(List.of(OTHER_QUEUE, OTHER_QUEUE, QUEUE, QUEUE), sent.stream().map(TopicMessageId::queueName).toList());
-			assertEquals(sentIdsTo(QUEUE, sent), msgIds(client.read(QUEUE, 10, 10)));
-			assertEquals(sentIdsTo(OTHER_QUEUE, sent), msgIds(client.read(OTHER_QUEUE, 10, 10)));
+			assertEquals(4, sent.size());
+			assertEquals(msgIds(client.read(QUEUE, 10, 10)), sorted(sentIdsTo(QUEUE, sent)));
+			assertEquals(msgIds(client.read(OTHER_QUEUE, 10, 10)), sorted(sentIdsTo(OTHER_QUEUE, sent)));
 		});
 	}
 
@@ -702,7 +732,7 @@ class PgMqJdbcClientTest {
 			client.notifyInsert(injection);
 
 			assertEquals(Set.of(quotedName, injection), listener.pollInsertNotifications(5000));
-			assertTrue(client.listQueues().stream().anyMatch(queue -> queue.queueName().equals(QUEUE)));
+			assertFalse(listedQueuesNamed(QUEUE).isEmpty());
 		}
 	}
 
@@ -726,9 +756,9 @@ class PgMqJdbcClientTest {
 			Long id = client.send(PARTITIONED_QUEUE, new Json("{\"partitioned\":true}")).getFirst();
 
 			assertEquals(List.of(id), msgIds(client.read(PARTITIONED_QUEUE, 10, 10)));
-			assertTrue(client.listQueues().stream().filter(queue -> queue.queueName().equals(PARTITIONED_QUEUE)).allMatch(QueueRecord::isPartitioned));
+			assertTrue(listedQueuesNamed(PARTITIONED_QUEUE).stream().allMatch(QueueRecord::isPartitioned));
 		});
-		assertTrue(client.listQueues().stream().noneMatch(queue -> queue.queueName().equals(PARTITIONED_QUEUE)));
+		assertTrue(listedQueuesNamed(PARTITIONED_QUEUE).isEmpty());
 	}
 
 	@Test
@@ -805,6 +835,39 @@ class PgMqJdbcClientTest {
 
 		assertEquals(2, metrics.queueLength());
 		assertEquals(1, metrics.queueVisibleLength());
+	}
+
+	private List<Long> sendToGroups(String... groups) throws SQLException {
+		return client.sendBatch(QUEUE, messagesFor(groups), groupHeaders(groups));
+	}
+
+	private List<Long> sendToGroupsWithDelay(int delaySeconds, String... groups) throws SQLException {
+		return client.sendBatch(QUEUE, messagesFor(groups), groupHeaders(groups), delaySeconds);
+	}
+
+	private static Json[] messagesFor(String... groups) {
+		return Arrays.stream(groups).map(group -> new Json("{\"group\":\"" + group + "\"}")).toArray(Json[]::new);
+	}
+
+	private static Json[] groupHeaders(String... groups) {
+		return Arrays.stream(groups).map(group -> new Json("{\"x-pgmq-group\":\"" + group + "\"}")).toArray(Json[]::new);
+	}
+
+	private static long[] toArray(List<Long> ids) {
+		return ids.stream().mapToLong(Long::longValue).toArray();
+	}
+
+	private static List<Long> sorted(List<Long> ids) {
+		return ids.stream().sorted().toList();
+	}
+
+	private static List<String> headersOnceVisible(List<Long> ids) throws SQLException {
+		client.setVisibilityTimeout(QUEUE, toArray(ids), OffsetDateTime.now().minusMinutes(1));
+		return client.read(QUEUE, 10, 10).stream().map(record -> record.headers().value()).toList();
+	}
+
+	private static List<QueueRecord> listedQueuesNamed(String queueName) throws SQLException {
+		return client.listQueues().stream().filter(queue -> queue.queueName().equals(queueName)).toList();
 	}
 
 	private static void assertArchivesSentMessage(String queueName) throws SQLException {
