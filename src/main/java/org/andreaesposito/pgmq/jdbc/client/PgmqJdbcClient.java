@@ -5,13 +5,18 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLTransientException;
+import java.sql.Statement;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
+import org.postgresql.PGConnection;
+import org.postgresql.PGNotification;
 import org.postgresql.core.Oid;
 import org.postgresql.util.PGobject;
 
@@ -202,6 +207,56 @@ public class PgmqJdbcClient {
 		return executeQuery(MessageRecord::extract, sql, queueName, msgId, visibilityTimeoutSeconds).stream().findFirst();
 	}
 
+	/* Insert Notifications */
+	public void enableNotifyInsert(String queueName) throws SQLException {
+		String sql = "SELECT pgmq.enable_notify_insert(queue_name => ?)";
+		executeQuery(sql, queueName);
+	}
+
+	public void enableNotifyInsert(String queueName, int throttleIntervalMs) throws SQLException {
+		String sql = "SELECT pgmq.enable_notify_insert(queue_name => ?, throttle_interval_ms => ?)";
+		executeQuery(sql, queueName, throttleIntervalMs);
+	}
+
+	public void updateNotifyInsert(String queueName, int throttleIntervalMs) throws SQLException {
+		String sql = "SELECT pgmq.update_notify_insert(queue_name => ?, throttle_interval_ms => ?)";
+		executeQuery(sql, queueName, throttleIntervalMs);
+	}
+
+	public void disableNotifyInsert(String queueName) throws SQLException {
+		String sql = "SELECT pgmq.disable_notify_insert(queue_name => ?)";
+		executeQuery(sql, queueName);
+	}
+
+	public List<NotifyInsertThrottle> listNotifyInsertThrottles() throws SQLException {
+		String sql = "SELECT * FROM pgmq.list_notify_insert_throttles()";
+		return executeQuery(NotifyInsertThrottle::extract, sql);
+	}
+
+	public void notifyInsert(String queueName) throws SQLException {
+		String sql = "SELECT pg_notify(?, NULL)";
+		executeQuery(sql, insertChannel(queueName));
+	}
+
+	public void listen(String queueName) throws SQLException {
+		executeStatement("LISTEN " + quoteIdentifier(insertChannel(queueName)));
+	}
+
+	public void unlisten(String queueName) throws SQLException {
+		executeStatement("UNLISTEN " + quoteIdentifier(insertChannel(queueName)));
+	}
+
+	public Set<String> pollInsertNotifications(int timeoutMs) throws SQLException {
+		if (timeoutMs <= 0)
+			throw new IllegalArgumentException("timeoutMs must be > 0");
+		PGNotification[] notifications = connection.unwrap(PGConnection.class).getNotifications(timeoutMs);
+		Set<String> queueNames = new LinkedHashSet<>();
+		for (PGNotification notification : Objects.requireNonNullElse(notifications, new PGNotification[0])) {
+			queueNameOfInsertChannel(notification.getName()).ifPresent(queueNames::add);
+		}
+		return queueNames;
+	}
+
 	/* Topics */
 	public void bindTopic(String pattern, String queueName) throws SQLException {
 		String sql = "SELECT pgmq.bind_topic(pattern => ?, queue_name => ?)";
@@ -315,6 +370,23 @@ public class PgmqJdbcClient {
 
 	private static final SqlExtractor<Boolean> BOOLEAN_EXTRACTOR = firstColumnExtractor(ResultSet::getBoolean);
 
+	private static final String INSERT_CHANNEL_PREFIX = "pgmq.q_";
+	private static final String INSERT_CHANNEL_SUFFIX = ".INSERT";
+
+	private static String insertChannel(String queueName) {
+		return INSERT_CHANNEL_PREFIX + queueName + INSERT_CHANNEL_SUFFIX;
+	}
+
+	private static Optional<String> queueNameOfInsertChannel(String channel) {
+		if (!channel.startsWith(INSERT_CHANNEL_PREFIX) || !channel.endsWith(INSERT_CHANNEL_SUFFIX))
+			return Optional.empty();
+		return Optional.of(channel.substring(INSERT_CHANNEL_PREFIX.length(), channel.length() - INSERT_CHANNEL_SUFFIX.length()));
+	}
+
+	private static String quoteIdentifier(String identifier) {
+		return "\"" + identifier.replace("\"", "\"\"") + "\"";
+	}
+
 	private static void requireSameLength(Json[] msgs, Json[] headers) {
 		if (msgs.length != headers.length)
 			throw new IllegalArgumentException("msgs and headers must be the same length");
@@ -351,6 +423,15 @@ public class PgmqJdbcClient {
 
 	private void executeQuery(String sqlTemplate, Object... params) throws SQLException {
 		executeQuery(rs -> null, sqlTemplate, params);
+	}
+
+	private void executeStatement(String sql) throws SQLException {
+		retrying(() -> {
+			try (Statement statement = connection.createStatement()) {
+				statement.setQueryTimeout(queryTimeoutSeconds);
+				return statement.execute(sql);
+			}
+		});
 	}
 
 	private <T> T retrying(SqlSupplier<T> fn) throws SQLException {

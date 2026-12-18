@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -401,6 +402,87 @@ class PgMqJdbcClientTest {
 		client.validateTopicPattern("orders.#");
 
 		assertThrows(SQLException.class, () -> client.validateTopicPattern("orders..created"));
+	}
+
+	@Test
+	void enabledNotifyInsertIsListedWithDefaultThrottle() throws SQLException {
+		client.enableNotifyInsert(QUEUE);
+
+		List<NotifyInsertThrottle> throttles = client.listNotifyInsertThrottles();
+
+		assertEquals(List.of(QUEUE), throttles.stream().map(NotifyInsertThrottle::queueName).toList());
+		assertEquals(250, throttles.getFirst().throttleIntervalMs());
+		assertNotNull(throttles.getFirst().lastNotifiedAt());
+	}
+
+	@Test
+	void notifyInsertThrottleCanBeSetUpdatedAndDisabled() throws SQLException {
+		client.enableNotifyInsert(QUEUE, 1000);
+		assertEquals(1000, client.listNotifyInsertThrottles().getFirst().throttleIntervalMs());
+
+		client.updateNotifyInsert(QUEUE, 50);
+		assertEquals(50, client.listNotifyInsertThrottles().getFirst().throttleIntervalMs());
+
+		client.disableNotifyInsert(QUEUE);
+		assertTrue(client.listNotifyInsertThrottles().isEmpty());
+	}
+
+	@Test
+	void listenerReceivesQueueNameWhenNotifyInsertIsCommitted() throws SQLException {
+		try (Connection listening = dataSource.getConnection(); Connection producing = dataSource.getConnection()) {
+			PgmqJdbcClient listener = new PgmqJdbcClient(listening);
+			listener.listen(QUEUE);
+
+			producing.setAutoCommit(false);
+			new PgmqJdbcClient(producing).notifyInsert(QUEUE);
+			producing.commit();
+
+			assertEquals(Set.of(QUEUE), listener.pollInsertNotifications(5000));
+		}
+	}
+
+	@Test
+	void listenerReceivesNothingWhenNotifyInsertIsRolledBack() throws SQLException {
+		try (Connection listening = dataSource.getConnection(); Connection producing = dataSource.getConnection()) {
+			PgmqJdbcClient listener = new PgmqJdbcClient(listening);
+			listener.listen(QUEUE);
+
+			producing.setAutoCommit(false);
+			new PgmqJdbcClient(producing).notifyInsert(QUEUE);
+			producing.rollback();
+
+			assertTrue(listener.pollInsertNotifications(500).isEmpty());
+		}
+	}
+
+	@Test
+	void listeningWorksOnQueueNamesThatNeedQuotingWithoutAlteringTheStatement() throws SQLException {
+		String quotedName = "Mixed Case.\"queue\"";
+		String injection = "x\"; SELECT pgmq.drop_queue('" + QUEUE + "'); --";
+		try (Connection listening = dataSource.getConnection()) {
+			PgmqJdbcClient listener = new PgmqJdbcClient(listening);
+			listener.listen(quotedName);
+			listener.listen(injection);
+
+			client.notifyInsert(quotedName);
+			client.notifyInsert(injection);
+
+			assertEquals(Set.of(quotedName, injection), listener.pollInsertNotifications(5000));
+			assertTrue(client.listQueues().stream().anyMatch(queue -> queue.queueName().equals(QUEUE)));
+		}
+	}
+
+	@Test
+	void unlistenedQueueIsNoLongerDelivered() throws SQLException {
+		try (Connection listening = dataSource.getConnection()) {
+			PgmqJdbcClient listener = new PgmqJdbcClient(listening);
+			listener.listen(QUEUE);
+
+			listener.unlisten(QUEUE);
+			client.notifyInsert(QUEUE);
+
+			assertTrue(listener.pollInsertNotifications(500).isEmpty());
+		}
 	}
 
 	private static List<Long> sentIdsTo(String queueName, List<TopicMessageId> sent) {
