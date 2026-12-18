@@ -344,7 +344,7 @@ public class PgmqJdbcClient {
 			try {
 				return fn.get();
 			} catch (SQLTransientException transientEx) {
-				if (tryCount >= maxRetries)
+				if (tryCount >= maxRetries || !connection.getAutoCommit())
 					throw transientEx;
 				tryCount++;
 			}
