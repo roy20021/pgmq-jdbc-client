@@ -267,13 +267,24 @@ class PgMqJdbcClientTest {
 	void queryTimeoutInsideOpenTransactionSurfacesTheCancellationNotTheAbortedTransaction() throws SQLException {
 		try (Connection connection = dataSource.getConnection()) {
 			connection.setAutoCommit(false);
-			PgmqJdbcClient transactionalClient = new PgmqJdbcClient(connection, 1, 3);
+			PgmqJdbcClient transactionalClient = new PgmqJdbcClient(connection, 1);
 
 			SQLException thrown = assertThrows(SQLException.class, () -> transactionalClient.readWithPoll(QUEUE, 10, 1, 5, 100));
 
 			assertEquals(PSQLState.QUERY_CANCELED.getState(), thrown.getSQLState());
 
 			connection.rollback();
+		}
+	}
+
+	@Test
+	void queryTimeoutInAutocommitCancelsTheLongRunningStatement() throws SQLException {
+		try (Connection connection = dataSource.getConnection()) {
+			PgmqJdbcClient autocommitClient = new PgmqJdbcClient(connection, 1);
+
+			SQLException thrown = assertThrows(SQLException.class, () -> autocommitClient.readWithPoll(QUEUE, 10, 1, 5, 100));
+
+			assertEquals(PSQLState.QUERY_CANCELED.getState(), thrown.getSQLState());
 		}
 	}
 
