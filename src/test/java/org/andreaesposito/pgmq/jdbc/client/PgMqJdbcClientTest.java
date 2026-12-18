@@ -3,11 +3,14 @@ package org.andreaesposito.pgmq.jdbc.client;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.OffsetDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
@@ -260,6 +263,210 @@ class PgMqJdbcClientTest {
 		}
 
 		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	@Test
+	void readMessageCarriesLastReadAt() throws SQLException {
+		client.send(QUEUE, new Json("{\"read\":\"me\"}"));
+
+		MessageRecord read = client.read(QUEUE, 10, 1).getFirst();
+
+		assertNotNull(read.lastReadAt());
+	}
+
+	@Test
+	void neverReadMessageHasNoLastReadAt() throws SQLException {
+		client.send(QUEUE, new Json("{\"pop\":\"unread\"}"));
+
+		MessageRecord popped = client.pop(QUEUE).orElseThrow();
+
+		assertNull(popped.lastReadAt());
+	}
+
+	@Test
+	void popWithQuantityRemovesUpToThatManyMessagesInOrder() throws SQLException {
+		List<Long> ids = client.sendBatch(QUEUE, new Json[] { new Json("{\"n\":1}"), new Json("{\"n\":2}"), new Json("{\"n\":3}") });
+
+		List<MessageRecord> popped = client.pop(QUEUE, 2);
+
+		assertEquals(ids.subList(0, 2), msgIds(popped));
+		assertEquals(List.of(ids.get(2)), msgIds(client.read(QUEUE, 10, 10)));
+	}
+
+	@Test
+	void visibilityTimeoutInSecondsMakesAnInFlightMessageReadableAgain() throws SQLException {
+		Long id = client.send(QUEUE, new Json("{\"vt\":\"seconds\"}")).getFirst();
+		client.read(QUEUE, 60, 1);
+
+		client.setVisibilityTimeout(QUEUE, id, 0);
+
+		assertEquals(List.of(id), msgIds(client.read(QUEUE, 10, 10)));
+	}
+
+	@Test
+	void visibilityTimeoutAsTimestampMakesAnInFlightMessageReadableAgain() throws SQLException {
+		Long id = client.send(QUEUE, new Json("{\"vt\":\"timestamp\"}")).getFirst();
+		client.read(QUEUE, 60, 1);
+
+		Optional<MessageRecord> updated = client.setVisibilityTimeout(QUEUE, id, OffsetDateTime.now().minusMinutes(1));
+
+		assertEquals(Optional.of(id), updated.map(MessageRecord::msgId));
+		assertEquals(List.of(id), msgIds(client.read(QUEUE, 10, 10)));
+	}
+
+	@Test
+	void batchVisibilityTimeoutInSecondsMakesInFlightMessagesReadableAgain() throws SQLException {
+		List<Long> ids = client.sendBatch(QUEUE, new Json[] { new Json("{\"n\":1}"), new Json("{\"n\":2}") });
+		client.read(QUEUE, 60, 2);
+
+		List<MessageRecord> updated = client.setVisibilityTimeout(QUEUE, toArray(ids), 0);
+
+		assertEquals(ids, sorted(msgIds(updated)));
+		assertEquals(ids, msgIds(client.read(QUEUE, 10, 10)));
+	}
+
+	@Test
+	void batchVisibilityTimeoutAsTimestampHidesMessagesUntilThatTime() throws SQLException {
+		List<Long> ids = client.sendBatch(QUEUE, new Json[] { new Json("{\"n\":1}"), new Json("{\"n\":2}") });
+
+		List<MessageRecord> updated = client.setVisibilityTimeout(QUEUE, toArray(ids), OffsetDateTime.now().plusHours(1));
+
+		assertEquals(ids, sorted(msgIds(updated)));
+		assertTrue(client.read(QUEUE, 10, 10).isEmpty());
+	}
+
+	@Test
+	void readGroupedFillsTheBatchFromTheOldestGroupFirst() throws SQLException {
+		List<Long> ids = sendToGroups("A", "B", "A", "A");
+
+		List<MessageRecord> read = client.readGrouped(QUEUE, 10, 3);
+
+		assertEquals(List.of(ids.get(0), ids.get(2), ids.get(3)), sorted(msgIds(read)));
+	}
+
+	@Test
+	void readGroupedNeverSkipsAheadOfAnInFlightMessageOfTheSameGroup() throws SQLException {
+		List<Long> ids = sendToGroups("A", "A", "B");
+		client.readGrouped(QUEUE, 60, 1);
+
+		List<MessageRecord> read = client.readGrouped(QUEUE, 10, 10);
+
+		assertEquals(List.of(ids.get(2)), msgIds(read));
+	}
+
+	@Test
+	void readGroupedWithPollWaitsForDelayedMessagesOfTheOldestGroup() throws SQLException {
+		List<Long> ids = sendToGroupsWithDelay(1, "A", "B", "A");
+
+		List<MessageRecord> read = client.readGroupedWithPoll(QUEUE, 10, 2);
+
+		assertEquals(List.of(ids.get(0), ids.get(2)), sorted(msgIds(read)));
+	}
+
+	@Test
+	void readGroupedWithPollAndTimingWaitsForDelayedMessagesOfTheOldestGroup() throws SQLException {
+		List<Long> ids = sendToGroupsWithDelay(1, "A", "B", "A");
+
+		List<MessageRecord> read = client.readGroupedWithPoll(QUEUE, 10, 2, 4, 100);
+
+		assertEquals(List.of(ids.get(0), ids.get(2)), sorted(msgIds(read)));
+	}
+
+	@Test
+	void readGroupedRrInterleavesGroupsKeepingOrderWithinEachGroup() throws SQLException {
+		List<Long> ids = sendToGroups("A", "A", "B", "B");
+
+		List<MessageRecord> read = client.readGroupedRr(QUEUE, 10, 4);
+
+		assertEquals(List.of(ids.get(0), ids.get(2), ids.get(1), ids.get(3)), msgIds(read));
+	}
+
+	@Test
+	void readGroupedRrWithPollInterleavesDelayedGroups() throws SQLException {
+		List<Long> ids = sendToGroupsWithDelay(1, "A", "A", "B");
+
+		List<MessageRecord> read = client.readGroupedRrWithPoll(QUEUE, 10, 3);
+
+		assertEquals(List.of(ids.get(0), ids.get(2), ids.get(1)), msgIds(read));
+	}
+
+	@Test
+	void readGroupedRrWithPollAndTimingInterleavesDelayedGroups() throws SQLException {
+		List<Long> ids = sendToGroupsWithDelay(1, "A", "A", "B");
+
+		List<MessageRecord> read = client.readGroupedRrWithPoll(QUEUE, 10, 3, 4, 100);
+
+		assertEquals(List.of(ids.get(0), ids.get(2), ids.get(1)), msgIds(read));
+	}
+
+	@Test
+	void readGroupedHeadReturnsAtMostTheHeadMessageOfEachGroup() throws SQLException {
+		List<Long> ids = sendToGroups("A", "A", "B", "B");
+
+		List<MessageRecord> read = client.readGroupedHead(QUEUE, 10, 10);
+
+		assertEquals(List.of(ids.get(0), ids.get(2)), sorted(msgIds(read)));
+	}
+
+	@Test
+	void readGroupedHeadWithPollReturnsTheHeadOfEachDelayedGroup() throws SQLException {
+		List<Long> ids = sendToGroupsWithDelay(1, "A", "A", "B");
+
+		List<MessageRecord> read = client.readGroupedHeadWithPoll(QUEUE, 10, 10);
+
+		assertEquals(List.of(ids.get(0), ids.get(2)), sorted(msgIds(read)));
+	}
+
+	@Test
+	void readGroupedHeadWithPollAndTimingReturnsTheHeadOfEachDelayedGroup() throws SQLException {
+		List<Long> ids = sendToGroupsWithDelay(1, "A", "A", "B");
+
+		List<MessageRecord> read = client.readGroupedHeadWithPoll(QUEUE, 10, 10, 4, 100);
+
+		assertEquals(List.of(ids.get(0), ids.get(2)), sorted(msgIds(read)));
+	}
+
+	@Test
+	void fifoIndexCanBeCreatedRepeatedlyOnAnExistingQueue() throws SQLException {
+		List<Long> ids = sendToGroups("A");
+
+		client.createFifoIndex(QUEUE);
+		client.createFifoIndex(QUEUE);
+
+		assertEquals(ids, msgIds(client.readGrouped(QUEUE, 10, 10)));
+	}
+
+	@Test
+	void fifoIndexesCanBeCreatedOnAllExistingQueues() throws SQLException {
+		List<Long> ids = sendToGroups("A");
+
+		client.createFifoIndexesAll();
+
+		assertEquals(ids, msgIds(client.readGrouped(QUEUE, 10, 10)));
+	}
+
+	private List<Long> sendToGroups(String... groups) throws SQLException {
+		return client.sendBatch(QUEUE, messagesFor(groups), groupHeaders(groups));
+	}
+
+	private List<Long> sendToGroupsWithDelay(int delaySeconds, String... groups) throws SQLException {
+		return client.sendBatch(QUEUE, messagesFor(groups), groupHeaders(groups), delaySeconds);
+	}
+
+	private static Json[] messagesFor(String... groups) {
+		return Arrays.stream(groups).map(group -> new Json("{\"group\":\"" + group + "\"}")).toArray(Json[]::new);
+	}
+
+	private static Json[] groupHeaders(String... groups) {
+		return Arrays.stream(groups).map(group -> new Json("{\"x-pgmq-group\":\"" + group + "\"}")).toArray(Json[]::new);
+	}
+
+	private static long[] toArray(List<Long> ids) {
+		return ids.stream().mapToLong(Long::longValue).toArray();
+	}
+
+	private static List<Long> sorted(List<Long> ids) {
+		return ids.stream().sorted().toList();
 	}
 
 	private static List<Long> msgIds(List<MessageRecord> records) {
